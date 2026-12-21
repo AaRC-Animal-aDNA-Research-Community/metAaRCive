@@ -18,8 +18,14 @@ from shapely.geometry import Point
 # Dictionary to store tested URLs and outcomes (retained for caching functionality)
 tested_urls = {}
 
+# Cache of HTTP status codes from url_status() (0 = server could not be reached)
+url_status_cache = {}
+
 # Cache for UBERON term validation results
 uberon_cache = {}
+
+# Optional NCBI API key (raises the E-utilities rate limit from 3 to 10 requests/sec)
+NCBI_API_KEY = os.environ.get("NCBI_API_KEY", "").strip()
 
 # Hard-coded lists for ENA and country validations
 ENA_TECH_ALLOWED = [
@@ -123,14 +129,15 @@ NGDC_ARCHIVES = ["GSA"]
 # List of special strings to ignore
 SPECIAL_STRINGS = ["missing", "not applicable", "AaRC curator"]
 
-def url_exists(url):
+def url_status(url):
     """
-    Checks if a URL is accessible using http.client (GET request) and caches the result.
-    This function is intended for status-code based checks (< 400). Retries on failure.
+    Performs a GET request using http.client and returns the final HTTP status code.
+    Returns 0 if the server could not be reached (network error, timeout, unsupported
+    scheme). Retries on 429/5xx responses and network failures. Caches the result.
     """
     url = str(url).strip()
-    if url in tested_urls:
-        return tested_urls[url]
+    if url in url_status_cache:
+        return url_status_cache[url]
 
     parsed_url = urlparse(url)
     scheme = parsed_url.scheme.lower()
@@ -140,7 +147,7 @@ def url_exists(url):
     if parsed_url.query:
         path += '?' + parsed_url.query
 
-    result = False
+    status_code = 0
     retries = 3
 
     for attempt in range(retries):
@@ -151,8 +158,8 @@ def url_exists(url):
             elif scheme == 'http':
                 conn = http.client.HTTPConnection(netloc, timeout=10)
             else:
-                tested_urls[url] = False
-                return False
+                url_status_cache[url] = 0
+                return 0
 
             headers = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64)"}
             conn.request("GET", path, headers=headers)
@@ -160,8 +167,7 @@ def url_exists(url):
             response.read()
 
             status_code = response.status
-            result = status_code < 400
-            
+
             # Retry on rate limiting (429 Too Many Requests) or server errors (5xx)
             if status_code == 429 or status_code >= 500:
                 print(f"WARNING: URL existence check for {url} returned status {status_code} on attempt {attempt + 1}/{retries}. Retrying...", file=sys.stderr)
@@ -169,7 +175,7 @@ def url_exists(url):
                 break
 
         except Exception as e:
-            result = False # Ensure result is False on exception
+            status_code = 0 # 0 signals that the server could not be reached
             print(f"WARNING: URL existence check for {url} failed on attempt {attempt + 1}/{retries}. Error: {e}", file=sys.stderr)
         finally:
             if conn:
@@ -178,7 +184,93 @@ def url_exists(url):
         if attempt < retries - 1:
             time.sleep(2) # Wait before retrying
 
-    tested_urls[url] = result
+    url_status_cache[url] = status_code
+    return status_code
+
+def url_exists(url):
+    """
+    Checks if a URL is accessible (status < 400). Thin wrapper around url_status().
+    """
+    status = url_status(url)
+    return 0 < status < 400
+
+def url_status_outcome(status):
+    """
+    Classifies an HTTP status code from url_status() as 'found', 'not_found'
+    (the server answered that the record does not exist) or 'unreachable'
+    (network failure, rate limiting, server error or other unexpected response).
+    """
+    if 0 < status < 400:
+        return "found"
+    if status in (404, 410):
+        return "not_found"
+    return "unreachable"
+
+def ncbi_eutils_url(endpoint, params):
+    """
+    Builds an NCBI E-utilities URL, adding NCBI_API_KEY from the environment if set.
+    """
+    params = dict(params)
+    if NCBI_API_KEY:
+        params["api_key"] = NCBI_API_KEY
+    return f"https://eutils.ncbi.nlm.nih.gov/entrez/eutils/{endpoint}?{urllib.parse.urlencode(params, safe='[]')}"
+
+def ncbi_rate_limit_sleep():
+    """
+    Delay to respect NCBI E-utilities rate limits
+    (3 req/sec without an API key, 10 req/sec with one).
+    """
+    time.sleep(0.11 if NCBI_API_KEY else 0.35)
+
+def ncbi_biosample_outcome(accession):
+    """
+    Looks up a BioSample accession in NCBI BioSample via ESearch.
+    Returns 'found', 'not_found' or 'unreachable'.
+    """
+    ncbi_rate_limit_sleep()
+    url = ncbi_eutils_url("esearch.fcgi", {"db": "biosample", "term": f"{accession}[accn]", "retmode": "json"})
+    status, content = get_url_content(url)
+    if status != 200:
+        return "unreachable"
+    try:
+        result = json.loads(content)["esearchresult"]
+        if "ERROR" in result:
+            return "unreachable"
+        return "found" if int(result.get("count", 0)) > 0 else "not_found"
+    except (ValueError, KeyError, TypeError):
+        return "unreachable"
+
+def biosample_exists(accession):
+    """
+    Resolves a BioSample accession. Caches the result.
+    - SAMC (NGDC): checked against the NGDC BioSample browser.
+    - SAME/SAMN/SAMD (INSDC): checked against EBI BioSamples first, then NCBI BioSample.
+      INSDC mirroring is incomplete, so some NCBI records are never visible at EBI.
+    Returns (outcome, archive_label), where outcome is 'found', 'not_found' or
+    'unreachable', and archive_label names the archive(s) consulted.
+    """
+    accession = str(accession).strip().upper()
+    cache_key = f"BIOSAMPLE:{accession}"
+    if cache_key in tested_urls:
+        return tested_urls[cache_key]
+
+    if accession.startswith("SAMC"):
+        outcome = url_status_outcome(url_status(f"https://ngdc.cncb.ac.cn/biosample/browse/{accession}"))
+        result = (outcome, "NGDC BioSample")
+    else:
+        ebi_outcome = url_status_outcome(url_status(f"https://www.ebi.ac.uk/biosamples/samples/{accession}"))
+        if ebi_outcome == "found":
+            result = ("found", "EBI BioSamples")
+        else:
+            ncbi_outcome = ncbi_biosample_outcome(accession)
+            if ncbi_outcome == "found":
+                result = ("found", "NCBI BioSample")
+            elif ebi_outcome == "not_found" and ncbi_outcome == "not_found":
+                result = ("not_found", "EBI BioSamples or NCBI BioSample")
+            else:
+                result = ("unreachable", "EBI BioSamples or NCBI BioSample")
+
+    tested_urls[cache_key] = result
     return result
 
 def get_url_content(url):
@@ -248,12 +340,9 @@ def accession_mt_exists(accession):
         return tested_urls[cache_key]
 
     # Use EFetch instead of ESummary to better handle records without GI numbers
-    BASE_URL_EFETCH = "https://eutils.ncbi.nlm.nih.gov/entrez/eutils/efetch.fcgi?db=nucleotide&id="
-
     def check_accession(acc):
-        # Delay to respect NCBI E-utilities rate limits (3 req/sec without API key)
-        time.sleep(0.35)
-        full_url = f"{BASE_URL_EFETCH}{acc}&rettype=acc&retmode=text"
+        ncbi_rate_limit_sleep()
+        full_url = ncbi_eutils_url("efetch.fcgi", {"db": "nucleotide", "id": acc, "rettype": "acc", "retmode": "text"})
         status, content = get_url_content(full_url)
         return status < 400 and acc.upper() in content.upper()
     
@@ -738,8 +827,9 @@ def main():
                 sheet_errors = [] 
                 deferred_incomplete_errors = []
 
-                # Track seen identifiers for duplicate checking
-                duplicate_check_cols = ["samp_name", "biosamples_accession", "mt_accession"]
+                # Track seen identifiers for duplicate checking.
+                # mt_accession is deliberately excluded: several rows can legitimately share one GenBank accession.
+                duplicate_check_cols = ["samp_name", "biosamples_accession"]
                 seen_identifiers = {col: {} for col in duplicate_check_cols}
 
                 # Determine required columns for this sheet (used for incomplete check and stats)
@@ -1126,16 +1216,8 @@ def main():
                                     # --- End Check ---
 
                                     accession_upper = accession.upper()
-                                    base_url = None
-                                    archive_group = None
-                                    
-                                    if accession_upper.startswith(INSDC_PREFIXES):
-                                        base_url = "https://www.ebi.ac.uk/biosamples/samples/"
-                                        archive_group = "EBI BioSamples"
-                                    elif accession_upper.startswith(NGDC_PREFIXES):
-                                        base_url = "https://ngdc.cncb.ac.cn/biosample/browse/"
-                                        archive_group = "NGDC BioSample" 
-                                    else:
+
+                                    if not accession_upper.startswith(INSDC_PREFIXES + NGDC_PREFIXES):
                                         # This should be caught by the regex check, but kept as a fallback.
                                         sheet_errors.append({
                                             "Sheet": sheet_name,
@@ -1149,8 +1231,8 @@ def main():
                                         })
                                         continue
 
-                                    full_url = f"{base_url}{accession}"
-                                    if not url_exists(full_url):
+                                    outcome, archive_label = biosample_exists(accession_upper)
+                                    if outcome == "not_found":
                                         sheet_errors.append({
                                             "Sheet": sheet_name,
                                             "Line": row_idx + 2,
@@ -1158,7 +1240,18 @@ def main():
                                             "Field Name": col_name,
                                             "Error Type": "Unresolved BioSample Accession",
                                             "Observed Value": accession,
-                                            "Error Details": f"URL failed to resolve in {archive_group}.",
+                                            "Error Details": f"Not found in {archive_label}.",
+                                            "Allowed values": final_allowed_value
+                                        })
+                                    elif outcome == "unreachable":
+                                        sheet_errors.append({
+                                            "Sheet": sheet_name,
+                                            "Line": row_idx + 2,
+                                            "Sample ID": first_column_value,
+                                            "Field Name": col_name,
+                                            "Error Type": "BioSample Lookup Failed",
+                                            "Observed Value": accession,
+                                            "Error Details": f"Could not reach {archive_label} to verify this accession (network error or service unavailable). Re-run validation later.",
                                             "Allowed values": final_allowed_value
                                         })
 
